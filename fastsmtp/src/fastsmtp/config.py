@@ -67,6 +67,15 @@ class Settings(DatabaseSettings):
         default=10 * 1024 * 1024,  # 10MB
         description="Maximum email message size in bytes",
     )
+    smtp_line_length_limit: int = Field(
+        default=64 * 1024,  # 64 KiB
+        ge=1000,
+        description=(
+            "Longest line accepted during DATA, in bytes including CRLF. RFC 5321 "
+            "4.5.3.1.6 makes 1000 the minimum a server must accept; senders such as "
+            "Exchange Online relay longer HTML lines unwrapped."
+        ),
+    )
     smtp_tls_hot_reload: bool = Field(
         default=False,
         description="Enable automatic TLS certificate reload when files change.",
@@ -350,6 +359,21 @@ class Settings(DatabaseSettings):
             "Raw message preservation requires S3 storage to be configured. "
             f"Missing settings: {', '.join(missing)}"
         )
+
+    @model_validator(mode="after")
+    def validate_smtp_line_length(self) -> "Settings":
+        """Keep the DATA line limit within one message.
+
+        The limit sizes the stream buffer aiosmtpd also reads command and AUTH
+        lines with, before any authentication, so it must not be unbounded. A
+        line longer than the largest accepted message is never useful.
+        """
+        if self.smtp_line_length_limit > self.smtp_max_message_size:
+            raise ValueError(
+                f"smtp_line_length_limit ({self.smtp_line_length_limit}) must not exceed "
+                f"smtp_max_message_size ({self.smtp_max_message_size})"
+            )
+        return self
 
     @model_validator(mode="after")
     def validate_metrics_access(self) -> "Settings":

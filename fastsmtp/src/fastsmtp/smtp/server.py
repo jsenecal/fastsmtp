@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from email import message_from_bytes
 from email.message import Message
-from typing import TYPE_CHECKING, Any, NamedTuple, cast
+from typing import TYPE_CHECKING, Any, AnyStr, NamedTuple, cast
 
 import idna
 
@@ -1073,15 +1073,54 @@ def _enforce_payload_size_limit(payload: dict, max_size: int) -> dict:
 _MAIL_AUTH_PARAM_RE = re.compile(r"\sAUTH=\S+", re.IGNORECASE)
 
 
-class AuthParamTolerantSMTP(SMTP):
-    """SMTP session that accepts and ignores the AUTH parameter on MAIL FROM.
+# Replies aiosmtpd sends itself when it refuses a message during DATA, before
+# the handler ever sees it. Keyed by reply prefix; the value is the log reason.
+# These are aiosmtpd's literal wording; tests/test_smtp_line_length.py fails if
+# an upgrade rewords them and the rejected count silently stops.
+_DATA_REFUSALS = {
+    "500 Line too long": "line too long",
+    "552 Error: Too much mail data": "message too large",
+}
 
-    Once AUTH is advertised in EHLO, RFC 4954 section 5 lets clients add
-    AUTH=<...> to MAIL FROM (Exchange Online always does) and lets the server
-    "treat the AUTH parameter as if it had not been supplied". aiosmtpd
-    replies 555 to any parameter it does not implement, so strip AUTH from
-    the argument before delegating.
+
+class AuthParamTolerantSMTP(SMTP):
+    """FastSMTP's SMTP session.
+
+    MAIL FROM accepts and ignores the AUTH parameter. Once AUTH is advertised
+    in EHLO, RFC 4954 section 5 lets clients add AUTH=<...> to MAIL FROM
+    (Exchange Online always does) and lets the server "treat the AUTH
+    parameter as if it had not been supplied". aiosmtpd replies 555 to any
+    parameter it does not implement, so strip AUTH from the argument before
+    delegating.
+
+    ``line_length_limit`` replaces aiosmtpd's 1001-octet default (#188).
+    aiosmtpd sizes the StreamReader buffer from it inside ``SMTP.__init__``,
+    so it must be set before delegating; assigning it later has no effect.
+    The buffer is shared with the command and AUTH readers: commands are
+    still refused above ``command_size_limit``, but only after up to this
+    many bytes of the line have been buffered. Settings bounds it by
+    ``smtp_max_message_size``, which already caps what DATA can buffer.
+
+    Refusals aiosmtpd issues during DATA are logged and counted as rejected,
+    since they never reach the handler that counts every other outcome.
     """
+
+    def __init__(
+        self, handler: Any, *, line_length_limit: int | None = None, **kwargs: Any
+    ) -> None:
+        if line_length_limit is not None:
+            self.line_length_limit = line_length_limit
+        super().__init__(handler, **kwargs)
+
+    async def push(self, status: AnyStr) -> None:
+        text = status.decode("ascii", "replace") if isinstance(status, bytes) else status
+        for prefix, reason in _DATA_REFUSALS.items():
+            if text.startswith(prefix):
+                SMTP_MESSAGES_TOTAL.labels(result="rejected").inc()
+                peer = self.session.peer if self.session else None
+                logger.warning(f"Refused message from {peer}: {reason} ({text})")
+                break
+        await super().push(status)
 
     @syntax("MAIL FROM: <address>", extended=" [SP <mail-parameters>]")
     async def smtp_MAIL(self, arg: str | None) -> None:
@@ -1131,6 +1170,13 @@ class SMTPServer:
         self._tls_server: asyncio.AbstractServer | None = None
         self._tls_manager: TLSContextManager | None = None
         self._hot_reload_task: asyncio.Task | None = None
+
+    def _session_kwargs(self) -> dict[str, Any]:
+        """SMTP session limits shared by the plain and implicit-TLS listeners."""
+        return {
+            "data_size_limit": self.settings.smtp_max_message_size,
+            "line_length_limit": self.settings.smtp_line_length_limit,
+        }
 
     @staticmethod
     def _bound_port(server: asyncio.AbstractServer | None, name: str) -> int:
@@ -1182,7 +1228,7 @@ class SMTPServer:
             port=self.settings.smtp_tls_port,
             loop=loop,
             ssl_context=self._tls_manager.context,
-            data_size_limit=self.settings.smtp_max_message_size,
+            **self._session_kwargs(),
         )
         # Start the server by awaiting _create_server() directly
         self._tls_server = await self.tls_controller._create_server()
@@ -1231,9 +1277,7 @@ class SMTPServer:
         tls_context = self._tls_manager.load_context()
 
         # Build kwargs for plain SMTP server
-        plain_smtp_kwargs: dict = {
-            "data_size_limit": self.settings.smtp_max_message_size,
-        }
+        plain_smtp_kwargs = self._session_kwargs()
 
         # Enable STARTTLS on plain port if TLS is configured
         if tls_context:
@@ -1273,7 +1317,7 @@ class SMTPServer:
                 port=self.settings.smtp_tls_port,
                 loop=loop,
                 ssl_context=tls_context,
-                data_size_limit=self.settings.smtp_max_message_size,
+                **self._session_kwargs(),
             )
             self._tls_server = await self.tls_controller._create_server()
             logger.info(
