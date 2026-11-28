@@ -33,7 +33,7 @@ absent from the OpenAPI schema - Prometheus text output is not a JSON API.
 
 | Metric | Type | Labels | Meaning |
 |--------|------|--------|---------|
-| `fastsmtp_smtp_messages_total` | Counter | `result` = `accepted`/`rejected`/`dropped` | Messages received. `dropped` means accepted then discarded by rules |
+| `fastsmtp_smtp_messages_total` | Counter | `result` = `accepted`/`rejected`/`dropped` | Messages received. `rejected` includes messages refused during DATA for a line or size over the limit. `dropped` means accepted then discarded by rules |
 | `fastsmtp_smtp_message_size_bytes` | Histogram | - | Message size (buckets 1KB-10MB) |
 | `fastsmtp_smtp_rate_limited_total` | Counter | `type` = `connection`/`message`/`recipient` | SMTP requests refused by rate limiting |
 

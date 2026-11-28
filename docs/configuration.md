@@ -19,8 +19,23 @@ all reach the same database.
 | `FASTSMTP_SMTP_TLS_KEY` | - | Path to TLS private key |
 | `FASTSMTP_SMTP_REQUIRE_STARTTLS` | `false` | Enforce STARTTLS |
 | `FASTSMTP_SMTP_MAX_MESSAGE_SIZE` | `10485760` | Largest message accepted, in bytes (10 MB) |
+| `FASTSMTP_SMTP_LINE_LENGTH_LIMIT` | `65536` | Longest line accepted during DATA, in bytes including CRLF (64 KB). Minimum `1000`, at most `FASTSMTP_SMTP_MAX_MESSAGE_SIZE` |
 | `FASTSMTP_SMTP_TLS_HOT_RELOAD` | `false` | Watch the certificate and key files and reload them without a restart |
 | `FASTSMTP_SMTP_TLS_RELOAD_INTERVAL` | `300` | Seconds between hot-reload checks |
+
+RFC 5321 requires a server to accept lines of up to 1000 bytes, but that is a
+minimum, not a cap. Senders such as Exchange Online relay generated HTML with
+much longer lines as-is, and a line over the limit is refused with
+`500 Line too long`, which the sender turns into a bounce. The message is lost.
+`FASTSMTP_SMTP_LINE_LENGTH_LIMIT` therefore defaults well above the RFC minimum,
+and `FASTSMTP_SMTP_MAX_MESSAGE_SIZE` remains the real bound on how much a sender
+can make the server buffer; the line limit may not exceed it. The same value also
+caps how much of a single command or AUTH line is buffered before it is refused,
+including before authentication. Commands are still refused above their own
+512-byte limit (plus extension allowances), so raising this setting does not
+admit longer commands. Refusals for either DATA limit are logged and counted as
+`rejected` in
+[`fastsmtp_smtp_messages_total`](monitoring.md#smtp-intake).
 
 `0.0.0.0` listens on IPv4 only. To serve both address families, as an MX with
 both A and AAAA records needs, set `FASTSMTP_SMTP_HOST=::`: the plain and TLS
